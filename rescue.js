@@ -53,7 +53,7 @@
     var o = document.createElement('div'); o.id = 'apc-rescue';
     o.innerHTML = '<div class="b" role="alertdialog" aria-labelledby="rs-h"><h1 id="rs-h">APC konnte nicht starten</h1>' +
       '<p>Die Daten auf diesem Gerät sind unverändert. Bitte zuerst neu laden. Hilft das nicht: Daten sichern und die Datei an Claude schicken, oder eine frühere Sicherung wiederherstellen.</p>' +
-      '<button class="p" id="rs-reload">Neu laden</button><button id="rs-backup">Daten sichern</button><button id="rs-restore">Sicherung wiederherstellen</button>' +
+      '<button class="p" id="rs-reload">Neu laden</button><button id="rs-backup">Daten sichern</button><button id="rs-restore">Sicherung wiederherstellen</button><button id="rs-mail">Fehler melden</button>' +
       '<input type="file" id="rs-file" accept="application/json,.json" hidden><div class="m" id="rs-msg" aria-live="polite"></div>' +
       '<div class="e" id="rs-err"></div></div>';
     document.body.appendChild(o);
@@ -63,6 +63,10 @@
     document.getElementById('rs-backup').onclick = function(){ try { backup(msg); } catch(e){ msg('Sicherung fehlgeschlagen: ' + e.message); } };
     var inp = document.getElementById('rs-file');
     document.getElementById('rs-restore').onclick = function(){ inp.value = ''; inp.click(); };
+    document.getElementById('rs-mail').onclick = function(){   // APC 3.7: Meldung über die Mail-App
+      var body = 'Die App konnte nicht starten.\n\nWas habe ich vorher gemacht?\n\n\n— Technische Angaben —\nAdresse: ' + location.pathname + '\nGerät: ' + navigator.userAgent + '\nFehler: ' + (errs.slice(0, 3).join(' · ') || 'unbekannt');
+      var a = document.createElement('a'); a.href = 'mailto:obere-sisal6r@icloud.com?subject=' + encodeURIComponent('APC Fehler · Start' + (/\/apc-beta\//.test(location.pathname) ? ' · Beta' : '')) + '&body=' + encodeURIComponent(body.slice(0, 1800));
+      document.body.appendChild(a); a.click(); a.remove(); msg('Die Mail-App sollte sich öffnen. Bildschirmfoto gerne anhängen.'); };
     inp.onchange = function(){ if (inp.files && inp.files[0]) restore(inp.files[0], msg); };
   }
 

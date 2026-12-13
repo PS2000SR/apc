@@ -1,0 +1,37 @@
+APC – Athlete Performance Centre
+Copyright (c) 2026 APC – Athlete Performance Centre. Alle Rechte vorbehalten.
+
+Dieser Code, die Inhalte (Missionen, Übungen, Texte, Anleitung), Grafiken,
+Animationen und das Design sind urheberrechtlich geschützt. Das Repository ist
+öffentlich sichtbar, damit die App über GitHub Pages läuft. Das ist keine
+Erlaubnis zur Nutzung.
+
+Ohne vorherige schriftliche Zustimmung ist es nicht erlaubt, den Code oder die
+Inhalte ganz oder teilweise zu kopieren, zu verändern, zu veröffentlichen, zu
+verbreiten, weiterzugeben, zu verkaufen oder für eigene Apps oder Dienste zu
+verwenden. Die Nutzung der App über die offizielle Adresse durch freigeschaltete
+Familien bleibt davon unberührt.
+
+Ausgenommen sind Bestandteile Dritter mit eigener Lizenz:
+- three/ (three.js) – MIT-Lizenz
+- pdf-lib.min.js (pdf-lib) – MIT-Lizenz
+- fonts/ (Barlow, Barlow Condensed) – SIL Open Font License 1.1, siehe fonts/OFL.txt
+
+---
+
+Copyright (c) 2026 APC – Athlete Performance Centre. All rights reserved.
+
+This code, the content (missions, exercises, texts, manual), graphics,
+animations and design are protected by copyright. The repository is publicly
+visible so that the app can run on GitHub Pages. This does not grant any
+permission to use it.
+
+Without prior written consent you may not copy, modify, publish, distribute,
+pass on, sell or use the code or the content, in whole or in part, for your own
+apps or services. Use of the app at its official address by approved families
+is not affected.
+
+Third-party components with their own licence are excluded:
+- three/ (three.js) – MIT licence
+- pdf-lib.min.js (pdf-lib) – MIT licence
+- fonts/ (Barlow, Barlow Condensed) – SIL Open Font License 1.1, see fonts/OFL.txt

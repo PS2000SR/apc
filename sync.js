@@ -21,9 +21,12 @@
   var SP = Storage.prototype, rawGet = SP.getItem, rawSet = SP.setItem, rawRem = SP.removeItem;
   var META = 'apc.sync.v1';
   // apc.cardimg deckt die Auswahl (apc.cardimg.v1) UND die eigenen Bilder (apc.cardimgs.v1) ab – bis APC 2.3 fehlten die Bilder (Tippfehler)
-  var SKIP = ['apc.sync.', 'apc.seenVersion', 'apc.cardimg', 'apc.clips.', 'apc.name', 'apc.theme', 'apc.xseen.', 'apc.defekt.'];   // apc.defekt: Kopien beschädigter Blöcke (APC 2.32), nur auf dem Gerät   // apc.xseen: gesehene Bonus-Meldungen pro Gerät
+  var SKIP = ['apc.sync.', 'apc.seenVersion', 'apc.cardimg', 'apc.clips.', 'apc.name', 'apc.theme', 'apc.xseen.', 'apc.defekt.', 'apc.lang.', 'apc.manualOffer'];   // apc.lang: Sprache pro Gerät (APC 2.7)   // apc.defekt: Kopien beschädigter Blöcke (APC 2.32), nur auf dem Gerät   // apc.xseen: gesehene Bonus-Meldungen pro Gerät
   var syncable = function(k){ k = String(k); return k.indexOf('apc.') === 0 && !SKIP.some(function(p){ return k.indexOf(p) === 0; }); };
   var enabled = !!(CFG.url && CFG.key);
+  // APC 3.9: Version der Datenschutzerklärung (datenschutz.js). Höher als die bestätigte → einmal neu bestätigen
+  var DS_VERSION = (window.APCDatenschutz && window.APCDatenschutz.version) || 1;
+  var dsNeeded = function(){ return typeof meta.dsv === 'number' && meta.dsv < DS_VERSION; };
 
   function loadMeta(){ try { return JSON.parse(rawGet.call(LS, META) || '{}') || {}; } catch(e){ return {}; } }
   var meta = loadMeta();
@@ -31,6 +34,8 @@
   Object.keys(meta.dirty).forEach(function(k){ if (!syncable(k)) delete meta.dirty[k]; });   // APC 2.31: z. B. eigene Bilder nie mehr hochladen
   if (meta.linked === true && !meta.status) meta.status = 'aktiv';   // Geräte, die schon vor 1.9 verbunden waren (auch offline sofort nutzbar)
   if (!meta.device) meta.device = Math.random().toString(36).slice(2, 10);
+  // APC 3.1: geheimer Geräteschlüssel (nur auf dem Gerät; die Datenbank kennt nur den Fingerabdruck)
+  if (!meta.devKey || meta.devKey.length < 32){ try { var rb = new Uint8Array(32); crypto.getRandomValues(rb); meta.devKey = Array.prototype.map.call(rb, function(x){ return ('0' + x.toString(16)).slice(-2); }).join(''); } catch(e){ meta.devKey = ''; } }
   function saveMeta(){ try { rawSet.call(LS, META, JSON.stringify(meta)); } catch(e){} }
 
   // ---- APC 2.4: zwei Vergleichsstände pro Block für das Zusammenführen ----
@@ -68,18 +73,19 @@
   // ---- Supabase-Zugriff (REST, ohne Zusatzbibliothek) ----
   var logged = function(){ return !!(meta.session && meta.session.refresh_token); };
   var active = function(){ return logged() && meta.status === 'aktiv'; };
-  var linked = function(){ return enabled && active() && meta.linked === true; };
+  var linked = function(){ return enabled && active() && meta.linked === true && !meta.voll && meta.nw !== false && !dsNeeded(); };   // APC 2.9 · 3.9 Datenschutz
   function errText(j, status){
     var m = (j && (j.error_description || j.msg || j.message || j.error)) || ('Fehler ' + status);
     var T = { 'Invalid login credentials':'E-Mail oder Passwort falsch.', 'Email not confirmed':'E-Mail-Adresse noch nicht bestätigt. Bitte den Link in der Bestätigungs-Mail öffnen.',
               'User already registered':'Für diese E-Mail gibt es schon ein Konto. Bitte anmelden.',
+              'New password should be different from the old password.':'Das neue Passwort muss sich vom alten unterscheiden.',
               'Failed to fetch':'Keine Verbindung zum Internet.', 'Load failed':'Keine Verbindung zum Internet.' };
     return T[m] || m;
   }
   function req(path, opt){
     opt = opt || {};
     var h = { 'apikey':CFG.key, 'Content-Type':'application/json' };
-    if (opt.auth) h.Authorization = 'Bearer ' + meta.session.access_token;
+    if (opt.auth){ h.Authorization = 'Bearer ' + meta.session.access_token; h['x-apc-geraet'] = meta.devMode === 'v1' ? meta.device : meta.devKey; }   // APC 2.9/3.1: Geräteschlüssel (v1 = alte Kennung, solange 05_geraeteschluessel.sql fehlt)
     Object.keys(opt.headers || {}).forEach(function(k){ h[k] = opt.headers[k]; });
     return fetch(CFG.url.replace(/\/$/, '') + path, { method:opt.method || 'GET', headers:h, body:opt.body ? JSON.stringify(opt.body) : undefined, keepalive:!!opt.keepalive })
       .catch(function(){ throw new Error('Keine Verbindung zum Internet.'); })
@@ -103,14 +109,116 @@
   function api(path, opt){ return token().then(function(){ opt = opt || {}; opt.auth = true; return req(path, opt); }); }
 
   // ---- Freigabe-Status (public.familien) ----
+  // APC 2.9: dazu die Bestätigung «Keine Weitergabe» (Spalte aus supabase/03_geraete.sql; fehlt sie noch, gilt sie als erledigt)
   function checkStatus(){
     if (!logged()) return Promise.resolve('');
-    return api('/rest/v1/familien?select=status').then(function(rows){
-      var s = (rows && rows[0] && rows[0].status) || 'wartend';
-      if (s !== meta.status){ meta.status = s; saveMeta(); }
-      return s;
+    // APC 3.9: dazu Zustimmung zur Datenschutzerklärung und Einwilligung Gesundheitsdaten (supabase/06_datenschutz.sql; fehlt es, bleibt alles wie bisher)
+    var noDs = function(r){ (r || []).forEach(function(x){ x.datenschutz_version = 'ohne-sql'; }); return r; };
+    return api('/rest/v1/familien?select=status,keine_weitergabe_am,datenschutz_version,gesundheit_am')
+      .catch(function(e){ if (e.status === 400) return api('/rest/v1/familien?select=status,keine_weitergabe_am').then(noDs); throw e; })
+      .catch(function(e){ if (e.status === 400) return api('/rest/v1/familien?select=status').then(function(r){ (r || []).forEach(function(x){ x.keine_weitergabe_am = 'ohne-sql'; }); return noDs(r); }); throw e; })
+      .then(function(rows){
+        var r = rows && rows[0], s = (r && r.status) || 'wartend', gh0 = health();
+        if (s !== meta.status){ meta.status = s; }
+        meta.nw = !r || !!r.keine_weitergabe_am;
+        if (!r || r.datenschutz_version === 'ohne-sql'){ meta.dsv = 'ohne-sql'; meta.gh = true; }
+        else { meta.dsv = +r.datenschutz_version || 0; meta.gh = !!r.gesundheit_am; }
+        if (health() !== gh0) ghChanged();
+        saveMeta();
+        return s;
+      });
+  }
+
+  // ---- APC 2.9: Gerätegrenze (supabase/03_geraete.sql) ----
+  // Jedes Gerät meldet sich mit seiner Kennung an. Ist die Grenze der Familie erreicht, bleibt die App gesperrt
+  // (meta.voll), und es wird weder geholt noch hochgeladen. Ohne das SQL-Skript (Funktion fehlt) gilt keine Grenze.
+  function devType(){
+    var u = navigator.userAgent || '';
+    if (/iPad/.test(u) || (/Macintosh/.test(u) && navigator.maxTouchPoints > 1)) return 'iPad';
+    if (/iPhone|iPod/.test(u)) return 'iPhone';
+    if (/Android/.test(u)) return 'Android';
+    if (/Macintosh|Mac OS/.test(u)) return 'Mac';
+    if (/Windows/.test(u)) return 'Windows';
+    return 'Anderes';
+  }
+  if (!meta.devName) meta.devName = devType();
+  var devCheck = 0;
+  function register(force){
+    if (!active()) return Promise.resolve(true);
+    if (!force && !meta.voll && Date.now() - devCheck < 5 * 60000) return Promise.resolve(true);   // höchstens alle 5 Min. (letzter Kontakt)
+    var done = function(r, mode){
+      devCheck = Date.now(); meta.devSql = true; meta.devMode = mode;
+      meta.voll = !!(r && r.ok === false && r.grund === 'voll') ? { anzahl:r.anzahl, max:r.max } : null;
+      saveMeta(); return !meta.voll;
+    };
+    var body = { p_name:meta.devName || devType(), p_typ:devType() };
+    // APC 3.1: zuerst mit Geräteschlüssel (05_geraeteschluessel.sql); fehlt das Skript, wie bisher mit der alten Kennung (03)
+    meta.devMode = 'v2';
+    return api('/rest/v1/rpc/geraet_anmelden_v2', { method:'POST', body:{ p_alt:meta.device, p_name:body.p_name, p_typ:body.p_typ } }).then(function(r){ return done(r, 'v2'); }, function(e){
+      if (e.status !== 404) throw e;
+      meta.devMode = 'v1';
+      return api('/rest/v1/rpc/geraet_anmelden', { method:'POST', body:{ p_geraet:meta.device, p_name:body.p_name, p_typ:body.p_typ } }).then(function(r){ return done(r, 'v1'); }, function(e2){
+        if (e2.status === 404){ meta.devSql = false; meta.voll = null; saveMeta(); devCheck = Date.now(); return true; }   // SQL noch nicht ausgeführt: keine Grenze
+        throw e2;
+      });
     });
   }
+  var devList = null, devMax = 0, devRemovedAt = null, devErr = '', devNoSql = false;
+  function loadDevices(){
+    if (!logged()) return Promise.resolve(null);
+    var v2 = meta.devMode !== 'v1';
+    var v1list = function(){ v2 = false; return api('/rest/v1/geraete?select=geraet_id,name,typ,erstes_login,letzter_kontakt&order=erstes_login.asc'); };
+    return Promise.all([
+      v2 ? api('/rest/v1/rpc/geraete_liste', { method:'POST', body:{} }).catch(function(e){ if (e.status === 404) return v1list(); throw e; })   // APC 3.1: ohne Kennungen, «dieses» = dieses Gerät; ohne 05 wie bisher
+         : v1list(),
+      api('/rest/v1/familien?select=max_geraete,geraet_entfernt_am')
+    ]).then(function(res){
+      devList = (Array.isArray(res[0]) ? res[0] : []).map(function(d){ return v2 ? d : { id:d.geraet_id, name:d.name, typ:d.typ, erstes_login:d.erstes_login, letzter_kontakt:d.letzter_kontakt, dieses:d.geraet_id === meta.device }; }); var f = (res[1] || [])[0] || {};
+      devMax = f.max_geraete || 3; devRemovedAt = f.geraet_entfernt_am || null; devErr = ''; devNoSql = false;
+      return devList;
+    }, function(e){ devNoSql = e.status === 404 || e.status === 400; devErr = devNoSql ? '' : e.message; devList = null; return null; });
+  }
+  function renameDevice(id, name){
+    var me = (devList || []).some(function(d){ return d.id === id && d.dieses; });
+    var call = meta.devMode === 'v1' ? api('/rest/v1/rpc/geraet_umbenennen', { method:'POST', body:{ p_geraet:id, p_name:name } })
+                                     : api('/rest/v1/rpc/geraet_umbenennen_v2', { method:'POST', body:{ p_id:id, p_name:name } });
+    return call.then(function(){ if (me){ meta.devName = name; saveMeta(); } return loadDevices(); });
+  }
+  function removeDevice(id){
+    var call = meta.devMode === 'v1' ? api('/rest/v1/rpc/geraet_entfernen', { method:'POST', body:{ p_geraet:id } })
+                                     : api('/rest/v1/rpc/geraet_entfernen_v2', { method:'POST', body:{ p_id:id } });
+    return call.then(function(r){
+      if (r && r.ok) return loadDevices().then(function(){ return ''; });
+      if (r && r.grund === 'frist') return 'Ein Gerät kann nur einmal in 30 Tagen entfernt werden. Wieder möglich ab ' + dateCH(r.ab) + '. Sonst beim Betreiber melden.';
+      if (r && r.grund === 'selbst') return 'Dieses Gerät kann hier nicht entfernt werden.';
+      return loadDevices().then(function(){ return 'Das Gerät wurde nicht gefunden.'; });
+    });
+  }
+  var dateCH = function(iso){ try { return new Date(iso).toLocaleDateString(window.APC_LOCALE || 'de-CH', { day:'2-digit', month:'2-digit', year:'numeric' }); } catch(e){ return String(iso || ''); } };
+  function devListHTML(){
+    if (!devList || !devList.length) return '';
+    var h = '<ul class="sy-devs">';
+    devList.forEach(function(d){
+      var me = !!d.dieses;
+      h += '<li><div><b>' + esc(d.name || d.typ || 'Gerät') + '</b>' + (me ? ' <span class="sy-me">Dieses Gerät</span>' : '') +
+        '<small>' + (d.typ ? '<span>' + esc(d.typ) + '</span> · ' : '') + '<span>Letzter Kontakt: ' + esc(when(d.letzter_kontakt)) + '</span></small></div>' +
+        '<span class="sy-dbtn">' + (me ? '<button type="button" class="btn btn-ghost btn-small" data-dren="' + esc(d.id) + '">Umbenennen</button>'
+          : '<button type="button" class="btn btn-ghost btn-small" data-ddel="' + esc(d.id) + '">Entfernen</button>') + '</span></li>';
+    });
+    return h + '</ul>';
+  }
+  function bindDevices(root, say, after){
+    root.querySelectorAll('[data-dren]').forEach(function(b){ b.onclick = function(){
+      var cur = (devList || []).filter(function(d){ return d.id === b.dataset.dren; })[0];
+      var n = prompt('Name für dieses Gerät (z. B. «iPad Spieler»):', cur ? cur.name : '');
+      if (n === null) return; n = n.trim().slice(0, 40); if (!n) return;
+      b.disabled = true; renameDevice(b.dataset.dren, n).then(function(){ after(''); }, function(e){ b.disabled = false; say(e.message); }); }; });
+    root.querySelectorAll('[data-ddel]').forEach(function(b){ b.onclick = function(){
+      if (!confirm(TXT_DDEL)) return;
+      b.disabled = true; removeDevice(b.dataset.ddel).then(function(msg){ after(msg || 'Gerät entfernt.'); }, function(e){ b.disabled = false; say(e.message); }); }; });
+  }
+  var TXT_DDEL = 'Dieses Gerät entfernen? Es wird abgemeldet und braucht danach wieder einen freien Platz. Möglich ist das einmal in 30 Tagen.';
+  var TXT_NW = 'Ein Login gilt nur für eine Familie und darf nicht an Dritte weitergegeben werden.';
 
   // ---- Abgleich ----
   function localKeys(){ var out = []; for (var i = 0; i < LS.length; i++){ var k = LS.key(i); if (k && syncable(k)) out.push(k); } return out; }
@@ -217,6 +325,10 @@
       // geändert wurden und in der Cloud fehlen, werden auch hier entfernt.
       return api('/rest/v1/kv?select=key').then(function(all){
         var inCloud = {}; (all || []).forEach(function(r){ inCloud[r.key] = 1; });
+        // APC 2.9: Liefert die Cloud gar nichts, obwohl schon abgeglichen wurde (z. B. Gerät gerade abgemeldet,
+        // Zugriff verweigert), hier nichts löschen – sonst gingen Daten auf dem Gerät verloren.
+        var guard = !(all || []).length && localKeys().some(function(k){ return getBase(k) !== null; });
+        if (guard){ devCheck = 0; return changed; }
         localKeys().forEach(function(k){
           if (inCloud[k] || meta.dirty[k]) return;
           if (getBase(k) !== null){ rawRem.call(LS, k); setBase(k, null); changed++; }
@@ -248,11 +360,14 @@
     // Zuerst den Freigabe-Status prüfen (offline gilt der zuletzt bekannte Status)
     running = checkStatus().then(function(){ if (meta.err === NETERR){ meta.err = ''; saveMeta(); } }, function(){}).then(function(){   // Status erreichbar = wieder online
       if (!active()) return;
+      return register().then(function(ok){
+      if (!ok || meta.nw === false) return;   // APC 2.9: Gerätegrenze erreicht oder Bestätigung fehlt: nichts holen oder hochladen
       if (meta.linked !== true) return meta.choice ? null : firstLink();
       // Auf Seiten mit laufender Mission oder offenen Formularen nur hochladen, nicht holen
       // Eltern-Bereich (ab 2.42): holen ja, aber nie automatisch neu laden – dort erscheint der Hinweis «Aktualisieren»
       var safe = force || window.APC_screen === undefined || window.APC_screen === 'parents' || SAFE.indexOf(window.APC_screen) >= 0;
       return cleanCloud().then(function(){ return safe ? pull() : null; }).then(function(){ return push(); });
+      });
     }).catch(function(e){ meta.err = e.message; saveMeta(); }).then(function(){ busy = false; running = null; paint(); gate(); if (!(opt && opt.noReload)) maybeReload(); });
     return running;
   }
@@ -444,21 +559,21 @@
   // ---- Anmelden, Konto erstellen, erste Verknüpfung ----
   // Nach dem Anmelden: erst bei Status «aktiv» mit der Cloud verbinden
   function afterLogin(){
-    return checkStatus().then(function(s){ return s === 'aktiv' ? firstLink() : s; });
+    return checkStatus().then(function(s){ if (s !== 'aktiv') return s; return register(true).then(function(ok){ return ok && meta.nw !== false ? firstLink() : 'gesperrt'; }); });
   }
   function signIn(email, pw){
     return req('/auth/v1/token?grant_type=password', { method:'POST', body:{ email:email, password:pw } }).then(function(j){
-      setSession(j); meta.linked = false; meta.lastPull = ''; meta.status = ''; meta.choice = null; saveMeta(); return afterLogin(); });
+      setSession(j); meta.linked = false; meta.lastPull = ''; meta.status = ''; meta.choice = null; meta.voll = null; saveMeta(); return afterLogin(); });
   }
-  function signUp(email, pw, vorname, nachname){
+  function signUp(email, pw, vorname, nachname, gesundheit){
     var back = location.origin + location.pathname;
-    return req('/auth/v1/signup?redirect_to=' + encodeURIComponent(back), { method:'POST', body:{ email:email, password:pw, data:{ vorname:vorname, nachname:nachname } } })
+    return req('/auth/v1/signup?redirect_to=' + encodeURIComponent(back), { method:'POST', body:{ email:email, password:pw, data:{ vorname:vorname, nachname:nachname, keine_weitergabe:true, datenschutz:DS_VERSION, gesundheit:!!gesundheit } } })
       .then(function(j){ if (j && j.access_token){ setSession(j); meta.linked = false; meta.status = ''; saveMeta(); return afterLogin(); } return 'confirm'; });
   }
   function signOut(){
     var s = meta.session;
     if (s) req('/auth/v1/logout', { method:'POST', auth:true }).catch(function(){});
-    meta.session = null; meta.linked = false; meta.lastPull = ''; meta.choice = null; meta.status = ''; saveMeta(); paint(); gate();
+    meta.session = null; meta.linked = false; meta.lastPull = ''; meta.choice = null; meta.status = ''; meta.voll = null; meta.nw = undefined; meta.dsv = undefined; devList = null; saveMeta(); paint(); gate();
   }
   // Beim ersten Anmelden auf einem Gerät: Cloud leer → Gerätedaten hochladen. Gerät leer → Cloud übernehmen.
   // Beide haben Daten → Eltern entscheiden (meta.choice).
@@ -510,6 +625,14 @@
         (open ? ' ' + open + ' Änderung' + (open > 1 ? 'en warten' : ' wartet') + ' auf das Hochladen.' : ' Alles abgeglichen.') + '</p>' +
         (meta.err ? '<p class="sync-err">Letzter Fehler: ' + esc(meta.err) + '</p>' : '') +
         '<div class="bk-row"><button class="btn btn-primary btn-small" id="sy-now">Jetzt abgleichen</button><button class="btn btn-ghost btn-small" id="sy-out">Abmelden</button></div>';
+      // APC 2.9: Geräte mit diesem Login (2.91: immer sichtbar, mit Hinweis, wenn die Liste nicht geladen werden kann)
+      h += '<div class="sy-devbox"><p class="eyebrow">Geräte mit diesem Login</p>';
+      if (devList && devList.length) h += '<p class="sy-devn">' + devList.length + ' von ' + devMax + ' Geräten</p>' + devListHTML();
+      else if (devNoSql) h += '<p class="muted">Die Geräteliste erscheint, sobald die Gerätegrenze in der Datenbank eingerichtet ist (SQL-Skript 03_geraete.sql).</p>';
+      else if (devErr) h += '<p class="sync-err">Geräteliste nicht geladen: ' + esc(devErr) + '</p>';
+      else if (devList) h += '<p class="muted">Noch keine Geräte angemeldet. Dieses Gerät meldet sich beim nächsten Abgleich an.</p>';
+      else h += '<p class="muted">Geräteliste wird geladen …</p>';
+      h += '<p class="muted"><span>' + TXT_NW + '</span> <span>Ein altes Gerät (z. B. nach einem Gerätewechsel) lässt sich einmal in 30 Tagen selbst entfernen.</span></p></div>';
     }
     h += '<p id="sy-msg" aria-live="polite">' + esc(note) + '</p>';
     box.innerHTML = h;
@@ -520,10 +643,48 @@
     if ($('sy-dev')) $('sy-dev').onclick = function(){ if (confirm(TXT_DEV)) run(this, useDevice(), function(){ return 'Daten hochgeladen.'; }); };
     if ($('sy-now')) $('sy-now').onclick = function(){ var b = this; b.disabled = true; say('Gleiche ab …'); pull().then(function(){ return push(); }).then(function(){ note = 'Abgeglichen.'; paint(); if (needReload){ needReload = false; location.reload(); } }, function(e){ b.disabled = false; say(e.message); }); };
     if ($('sy-out')) $('sy-out').onclick = function(){ if (confirm(TXT_OUT)){ note = ''; signOut(); } };
+    bindDevices(box, say, function(msg){ note = msg; paint(); });
   }
   var TXT_CLOUD = 'Die Daten auf diesem Gerät werden durch die Daten aus der Cloud ersetzt. Weiter?';
   var TXT_DEV = 'Die Daten in der Cloud werden durch die Daten dieses Geräts ersetzt. Das andere Gerät übernimmt sie beim nächsten Abgleich. Weiter?';
   var TXT_OUT = 'Abmelden? Die Daten bleiben auf diesem Gerät. Die APC lässt sich erst nach einer neuen Anmeldung wieder öffnen.';
+
+  // ---- APC 3.8: Passwort vergessen / neues Passwort (Konzept «APC-Konzept-Passwort-vergessen») ----
+  // Der Link aus der E-Mail öffnet die App-Adresse mit #…type=recovery&access_token=… (auf iOS in Safari). Der Schlüssel bleibt nur im
+  // Arbeitsspeicher; die Zeichen nach # werden sofort entfernt. Safari wird NICHT angemeldet (sonst zählt es als Gerät).
+  var recov = null;   // { token } · { err } · { done, all }
+  function readRecovery(){
+    var h = location.hash || ''; if (h.indexOf('type=recovery') < 0 && h.indexOf('error_code=') < 0) return false;
+    var p = {}; h.replace(/^#/, '').split('&').forEach(function(kv){ var i = kv.indexOf('='); if (i > 0) try { p[decodeURIComponent(kv.slice(0, i))] = decodeURIComponent(kv.slice(i + 1).replace(/\+/g, ' ')); } catch(e){} });
+    if (p.type === 'recovery' && p.access_token) recov = { token:p.access_token };
+    else if (p.error_code || p.error) recov = { err:p.error_code || p.error };
+    try { history.replaceState(null, '', location.pathname + location.search); } catch(e){}
+    return true;
+  }
+  readRecovery();
+  window.addEventListener('hashchange', function(){ if (readRecovery()) gate(); });   // Link in einem schon offenen Tab
+  function requestReset(email){
+    var back = location.origin + location.pathname;
+    return req('/auth/v1/recover?redirect_to=' + encodeURIComponent(back), { method:'POST', body:{ email:email } })
+      .then(function(){ return true; }, function(e){ if (e.status === 429) throw new Error('Zu viele Anfragen. Bitte in einer Stunde nochmals versuchen.'); if (e.status) return true; throw e; });   // gleiche Meldung, ob registriert oder nicht
+  }
+  function setNewPassword(pw, all){
+    var H = { Authorization:'Bearer ' + recov.token };
+    return req('/auth/v1/user', { method:'PUT', headers:H, body:{ password:pw } })
+      .catch(function(e){ if (e.status === 401 || e.status === 403) throw new Error('Der Link ist abgelaufen oder wurde schon benutzt. Bitte auf der Anmeldeseite einen neuen Link anfordern.'); throw e; })
+      .then(function(){ return req('/auth/v1/logout?scope=' + (all ? 'global' : 'local'), { method:'POST', headers:H }).catch(function(){}); })
+      .then(function(){ recov = { done:true, all:!!all }; });
+  }
+  // Passwort ändern im Eltern-Bereich: altes Passwort prüfen (eigene, kurze Sitzung), neues setzen, kurze Sitzung wieder abmelden
+  function changePassword(oldPw, newPw){
+    if (!enabled || !logged() || !meta.session.email) return Promise.reject(new Error('Ohne Familien-Login nicht möglich.'));
+    return req('/auth/v1/token?grant_type=password', { method:'POST', body:{ email:meta.session.email, password:oldPw } }).then(function(j){
+      var H = { Authorization:'Bearer ' + j.access_token };
+      return req('/auth/v1/user', { method:'PUT', headers:H, body:{ password:newPw } })
+        .then(function(){ return req('/auth/v1/logout?scope=local', { method:'POST', headers:H }).catch(function(){}); })
+        .then(function(){ return true; });
+    }, function(e){ if (e.status === 400 || e.status === 401) return false; throw e; });
+  }
 
   // ---- Login-Pflicht: Anmeldefenster über der ganzen App ----
   // Die App öffnet sich erst mit einem freigeschalteten Login (Status «aktiv»). Hinweis: Das Fenster läuft
@@ -531,10 +692,14 @@
   var gEl = null, gMode = 'login', gNote = '', gBusy = false;
   function gateState(){
     if (!enabled) return '';
-    if (!logged()) return gMode;                       // 'login' oder 'register'
+    if (recov) return recov.done ? 'pwdone' : recov.err ? 'pwerr' : 'newpw';   // APC 3.8
+    if (!logged()) return gMode;   // 'login', 'register' oder 'forgot'                       // 'login' oder 'register'
     if (meta.status === 'wartend') return 'wartend';
     if (meta.status === 'deaktiviert') return 'deaktiviert';
     if (meta.status !== 'aktiv') return 'pruefen';
+    if (meta.voll) return 'voll';              // APC 2.9: Gerätegrenze erreicht
+    if (meta.nw === false) return 'weitergabe';   // APC 2.9: Bestätigung «Keine Weitergabe» fehlt
+    if (dsNeeded()) return 'datenschutz';         // APC 3.9: Datenschutzerklärung (neu) bestätigen
     if (meta.choice) return 'choice';
     if (meta.linked !== true) return 'verbinden';
     return '';
@@ -550,11 +715,30 @@
     if (st === 'login'){
       h += '<h2 id="gt-h">Anmelden</h2><p>Melde dich mit dem Login deiner Familie an. Neue Familien registrieren sich einmal und werden danach freigeschaltet.</p>' +
         '<div class="gt-form">' + field('gt-mail', 'E-Mail', 'email', 'username', ' inputmode="email"') + field('gt-pw', 'Passwort', 'password', 'current-password') + '</div>' +
-        '<button class="gt-b1" id="gt-in">Anmelden</button><button class="gt-b2" id="gt-toreg">Neu hier? Registrieren</button>';
+        '<button class="gt-b1" id="gt-in">Anmelden</button><button class="gt-b2" id="gt-toreg">Neu hier? Registrieren</button><button class="gt-b3" id="gt-tofg">Passwort vergessen?</button>';
+    } else if (st === 'forgot'){
+      h += '<h2 id="gt-h">Passwort vergessen</h2><p>Gib die E-Mail-Adresse deines Familien-Logins ein. Du bekommst einen Link, mit dem du ein neues Passwort festlegst. Deine Daten bleiben erhalten.</p>' +
+        '<div class="gt-form">' + field('gt-mail', 'E-Mail', 'email', 'username', ' inputmode="email"') + '</div>' +
+        '<button class="gt-b1" id="gt-send">Link senden</button><button class="gt-b2" id="gt-tolog">Zurück zur Anmeldung</button>';
+    } else if (st === 'newpw'){
+      h += '<h2 id="gt-h">Neues Passwort festlegen</h2><p>Mindestens 10 Zeichen. Danach meldest du dich in der APC mit dem neuen Passwort an. Deine Daten bleiben erhalten.</p>' +
+        '<div class="gt-form">' + field('gt-pw', 'Neues Passwort', 'password', 'new-password', ' minlength="10"') + field('gt-pw2', 'Neues Passwort wiederholen', 'password', 'new-password', ' minlength="10"') + '</div>' +
+        '<label class="gt-chk"><input type="checkbox" id="gt-all"><span>Alle Geräte abmelden (z. B. wenn jemand Fremdes das Passwort kennt). Eure Geräte müssen sich danach neu anmelden.</span></label>' +
+        '<button class="gt-b1" id="gt-pwsave">Passwort speichern</button>';
+    } else if (st === 'pwdone'){
+      h += '<h2 id="gt-h">Passwort geändert</h2><p>Öffne jetzt die APC vom Home-Bildschirm und melde dich mit dem neuen Passwort an. Dieser Browser wurde nicht angemeldet.</p>' +
+        (recov.all ? '<p>Alle Geräte wurden abgemeldet. Melde dich dort mit dem neuen Passwort neu an.</p>' : '') +
+        '<button class="gt-b2" id="gt-recok">Zur Anmeldung</button>';
+    } else if (st === 'pwerr'){
+      h += '<h2 id="gt-h">Link nicht mehr gültig</h2><p>Der Link ist abgelaufen oder wurde schon benutzt. Bitte einen neuen Link anfordern.</p>' +
+        '<button class="gt-b1" id="gt-recnew">Neuen Link anfordern</button><button class="gt-b2" id="gt-recok">Zur Anmeldung</button>';
     } else if (st === 'register'){
       h += '<h2 id="gt-h">Registrieren</h2><p>Nach der Registrierung wird dein Zugang geprüft und freigeschaltet. Vorname und Name dienen nur der Freigabe und sind für andere Familien nicht sichtbar.</p>' +
         '<div class="gt-form">' + field('gt-vn', 'Vorname', 'text', 'given-name', ' maxlength="60"') + field('gt-nn', 'Name', 'text', 'family-name', ' maxlength="60"') +
         field('gt-mail', 'E-Mail', 'email', 'username', ' inputmode="email"') + field('gt-pw', 'Passwort (mind. 10 Zeichen)', 'password', 'new-password', ' minlength="10"') + '</div>' +
+        '<label class="gt-chk"><input type="checkbox" id="gt-ds"><span>Ich habe die <button type="button" class="gt-lnk" data-ds="open">Datenschutzerklärung</button> gelesen und bin einverstanden.</span></label>' +
+        '<label class="gt-chk"><input type="checkbox" id="gt-nw"><span>Ich bestätige: Das Login gilt nur für unsere Familie und wird nicht an Dritte weitergegeben.</span></label>' +
+        '<label class="gt-chk"><input type="checkbox" id="gt-gh"><span>Freiwillig: Ich willige ausdrücklich ein, dass Gesundheitsdaten meines Kindes gespeichert werden (Schmerzen, Befinden, Belastung, Schlaf-Vermerke). <button type="button" class="gt-lnk" data-ds="gh">Welche Daten?</button></span></label>' +
         '<button class="gt-b1" id="gt-up">Registrieren</button><button class="gt-b2" id="gt-tolog">Zurück zur Anmeldung</button>';
     } else if (st === 'wartend'){
       h += '<h2 id="gt-h">Registrierung eingegangen</h2><p>Angemeldet als <b>' + mail + '</b>. Deine Registrierung wird geprüft. Sobald dein Zugang freigeschaltet ist, öffnet sich die APC.</p>' +
@@ -562,6 +746,23 @@
     } else if (st === 'deaktiviert'){
       h += '<h2 id="gt-h">Zugang deaktiviert</h2><p>Der Zugang für <b>' + mail + '</b> ist im Moment deaktiviert. Die Daten auf diesem Gerät bleiben erhalten.</p>' +
         '<button class="gt-b1" id="gt-check">Erneut prüfen</button><button class="gt-b2" id="gt-out">Abmelden</button>';
+    } else if (st === 'voll'){
+      var vm = meta.voll || {};
+      h += '<h2 id="gt-h">Zu viele Geräte</h2><p>Das Login <b>' + mail + '</b> wird schon auf ' + (vm.anzahl || 3) + ' Geräten genutzt. Mehr sind nicht möglich.</p>' +
+        '<p>' + TXT_NW + '</p>' +
+        (devList && devList.length ? '<p class="gt-muted">Ist ein altes Gerät nicht mehr in Gebrauch, kannst du es hier entfernen (einmal in 30 Tagen). Sonst beim Betreiber melden.</p>' + devListHTML() : '<p class="gt-muted">Ein altes Gerät lässt sich im Eltern-Bereich eines anderen Geräts entfernen. Sonst beim Betreiber melden.</p>') +
+        '<button class="gt-b1" id="gt-check">Erneut prüfen</button><button class="gt-b2" id="gt-out">Abmelden</button>';
+    } else if (st === 'weitergabe'){
+      h += '<h2 id="gt-h">Kurz bestätigen</h2><p>' + TXT_NW + '</p>' +
+        '<label class="gt-chk"><input type="checkbox" id="gt-nw"><span>Ich bestätige: Das Login gilt nur für unsere Familie und wird nicht an Dritte weitergegeben.</span></label>' +
+        '<button class="gt-b1" id="gt-nwok">Bestätigen</button><button class="gt-b2" id="gt-out">Abmelden</button>';
+    } else if (st === 'datenschutz'){
+      h += '<h2 id="gt-h">Datenschutz</h2><p>' + (meta.dsv > 0 ? 'Die Datenschutzerklärung wurde angepasst. Bitte lies sie und bestätige einmal neu.' : 'Die APC hat jetzt eine Datenschutzerklärung. Bitte lies sie und bestätige einmal.') + '</p>' +
+        '<button class="gt-b2" type="button" data-ds="open">Datenschutzerklärung lesen</button>' +
+        '<label class="gt-chk"><input type="checkbox" id="gt-ds"><span>Ich habe die <button type="button" class="gt-lnk" data-ds="open">Datenschutzerklärung</button> gelesen und bin einverstanden.</span></label>' +
+        '<label class="gt-chk"><input type="checkbox" id="gt-gh"><span>Freiwillig: Ich willige ausdrücklich ein, dass Gesundheitsdaten meines Kindes gespeichert werden (Schmerzen, Befinden, Belastung, Schlaf-Vermerke). <button type="button" class="gt-lnk" data-ds="gh">Welche Daten?</button></span></label>' +
+        '<p class="gt-muted">Ohne dieses zweite Häkchen sind «Etwas tut weh», Befinden, Schlaf-Vermerke und Belastungsampel ausgeschaltet. Ändern geht jederzeit im Eltern-Bereich.</p>' +
+        '<button class="gt-b1" id="gt-dsok">Bestätigen</button><button class="gt-b2" id="gt-out">Abmelden</button>';
     } else if (st === 'choice'){
       h += '<h2 id="gt-h">Welche Daten sollen gelten?</h2><p>Angemeldet als <b>' + mail + '</b>. In der Cloud und auf diesem Gerät gibt es schon Daten.</p>' +
         '<p class="gt-muted">Auf einem zweiten Gerät ist «Cloud übernehmen» richtig.</p>' +
@@ -571,7 +772,7 @@
         (meta.err ? '<p class="gt-err">' + esc(meta.err) + '</p>' : '') +
         '<button class="gt-b1" id="gt-check">Erneut versuchen</button><button class="gt-b2" id="gt-out">Abmelden</button>';
     }
-    h += '<p id="gt-msg" aria-live="polite">' + esc(gNote) + '</p></div>';
+    h += '<p id="gt-msg" aria-live="polite">' + esc(gNote) + '</p><p class="gt-copy"><span>© 2026 APC – Athlete Performance Centre.</span> <span>Alle Rechte vorbehalten.</span><br><button type="button" class="gt-lnk" data-ds="open">Datenschutzerklärung</button></p></div>';
     var keep = {}; ['gt-vn', 'gt-nn', 'gt-mail'].forEach(function(id){ var i = gEl.querySelector('#' + id); if (i) keep[id] = i.value; });
     gEl.innerHTML = h;
     Object.keys(keep).forEach(function(id){ var i = gEl.querySelector('#' + id); if (i) i.value = keep[id]; });
@@ -590,18 +791,44 @@
       var vn = $('gt-vn').value.trim(), nn = $('gt-nn').value.trim();
       if (!vn || !nn){ say('Bitte Vorname und Name eingeben.'); return; }
       var c = mailPw(); if (!c) return;
-      run(this, function(){ return signUp(c[0], c[1], vn, nn); }, function(r){
+      if (!$('gt-ds').checked){ say('Bitte die Datenschutzerklärung lesen und bestätigen.'); return; }
+      if (!$('gt-nw').checked){ say('Bitte bestätigen, dass das Login nicht an Dritte weitergegeben wird.'); return; }
+      var gh = $('gt-gh').checked;
+      run(this, function(){ return signUp(c[0], c[1], vn, nn, gh); }, function(r){
         if (r === 'confirm'){ gMode = 'login'; return 'Registrierung gespeichert. Bitte den Link in der Bestätigungs-Mail öffnen und dich danach hier anmelden.'; } });
     };
     if ($('gt-toreg')) $('gt-toreg').onclick = function(){ gMode = 'register'; gNote = ''; gate(); };
+    if ($('gt-tofg')) $('gt-tofg').onclick = function(){ gMode = 'forgot'; gNote = ''; gate(); };
+    if ($('gt-send')) $('gt-send').onclick = function(){ var e = $('gt-mail').value.trim();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e)){ say('Bitte eine gültige E-Mail-Adresse eingeben.'); return; }
+      run(this, function(){ return requestReset(e); }, function(){ gMode = 'login'; return 'Falls diese Adresse registriert ist, kommt in wenigen Minuten eine E-Mail mit einem Link. Auch im Spam-Ordner nachsehen.'; }); };
+    if ($('gt-pwsave')) $('gt-pwsave').onclick = function(){ var p = $('gt-pw').value, p2 = $('gt-pw2').value;
+      if (p.length < 10){ say('Das Passwort braucht mindestens 10 Zeichen.'); return; }
+      if (p !== p2){ say('Die beiden Passwörter stimmen nicht überein.'); return; }
+      var all = $('gt-all').checked; run(this, function(){ return setNewPassword(p, all); }); };
+    if ($('gt-recok')) $('gt-recok').onclick = function(){ recov = null; gMode = 'login'; gNote = ''; gate(); };
+    if ($('gt-recnew')) $('gt-recnew').onclick = function(){ recov = null; gMode = 'forgot'; gNote = ''; gate(); };
     if ($('gt-tolog')) $('gt-tolog').onclick = function(){ gMode = 'login'; gNote = ''; gate(); };
     if ($('gt-check')) $('gt-check').onclick = function(){ meta.err = ''; run(this, function(){ return cycle(); }, function(){
       return meta.status === 'wartend' ? 'Noch nicht freigeschaltet.' : meta.status === 'deaktiviert' ? 'Der Zugang ist weiterhin deaktiviert.' : ''; }); };
+    gEl.querySelectorAll('[data-ds]').forEach(function(b){ b.onclick = function(e){ e.preventDefault(); e.stopPropagation(); var D = window.APCDatenschutz; if (D) (b.getAttribute('data-ds') === 'gh' ? D.ghInfo : D.open)(); }; });
+    if ($('gt-dsok')) $('gt-dsok').onclick = function(){
+      if (!$('gt-ds').checked){ say('Bitte die Datenschutzerklärung lesen und bestätigen.'); return; }
+      var gh = $('gt-gh').checked, before = health();
+      run(this, function(){ return api('/rest/v1/rpc/datenschutz_bestaetigen', { method:'POST', body:{ p_version:DS_VERSION, p_gesundheit:gh } }).then(function(){
+        meta.dsv = DS_VERSION; meta.gh = gh; saveMeta(); if (before !== gh) ghChanged(); return cycle(); }); }); };
+    if ($('gt-nwok')) $('gt-nwok').onclick = function(){
+      if (!$('gt-nw').checked){ say('Bitte das Kästchen ankreuzen.'); return; }
+      run(this, function(){ return api('/rest/v1/rpc/weitergabe_bestaetigen', { method:'POST', body:{} }).then(function(){ meta.nw = true; saveMeta(); return cycle(); }); }); };
+    if (st === 'voll'){
+      if (!devList && !gBusy) loadDevices().then(function(l){ if (l && l.length) gate(); });
+      bindDevices(gEl, say, function(msg){ gNote = msg; devCheck = 0; cycle().then(function(){ gate(); }); });
+    }
     if ($('gt-cloud')) $('gt-cloud').onclick = function(){ if (confirm(TXT_CLOUD)) run(this, useCloud); };
     if ($('gt-dev')) $('gt-dev').onclick = function(){ if (confirm(TXT_DEV)) run(this, useDevice); };
     if ($('gt-out')) $('gt-out').onclick = function(){ if (confirm(TXT_OUT)){ gMode = 'login'; gNote = ''; signOut(); } };
   }
-  function mount(el){ box = el; if (!box) return; box.classList.add('sync-box'); paint(); }
+  function mount(el){ box = el; if (!box) return; box.classList.add('sync-box'); paint(); if (logged()) loadDevices().then(paint); }
   var st = document.createElement('style');
   // Hohe Spezifität, weil die App alle Eingabefelder in den Eltern-Boxen als kleine Häkchen gestaltet (.pbox input)
   st.textContent = '.pbox .sync-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}' +
@@ -624,6 +851,8 @@
     '.gt-pn{background:var(--panel,#101A2C);color:var(--text,#ECF1F8);border:1.5px solid var(--line,#25334E);border-radius:18px;padding:24px;width:min(440px,100%);display:flex;flex-direction:column;gap:12px;font:16px/1.45 Barlow,system-ui,sans-serif}' +
     '.gt-pn h2{margin:0;font:800 28px/1.1 "Barlow Condensed",system-ui,sans-serif;letter-spacing:.02em}' +
     '.gt-pn p{margin:0;color:var(--muted,#8697B3)}.gt-pn p b{color:var(--text,#ECF1F8)}' +
+    '.gt-copy{margin:14px 0 0;text-align:center;font-size:.75rem;opacity:.65}' +
+    '.apc-gate .gt-lnk{display:inline;width:auto;min-height:0;margin:0;background:none;border:0;border-radius:0;padding:0;color:var(--ice,#7CC8FF);font:inherit;text-decoration:underline;cursor:pointer;vertical-align:baseline}.apc-gate .gt-copy .gt-lnk{margin-top:6px;padding:6px}' +
     '.gt-brand{font-weight:700;font-size:.8rem;letter-spacing:.14em;text-transform:uppercase;color:var(--ice,#7FD4FF)!important}' +
     '.gt-form{display:flex;flex-direction:column;gap:10px}' +
     '.gt-form label{display:flex;flex-direction:column;gap:4px;color:var(--muted,#8697B3);font-size:.9rem}' +
@@ -633,6 +862,14 @@
     '.gt-pn button:disabled{opacity:.6}' +
     '.gt-b1{background:var(--ice,#7FD4FF);color:var(--on-ice,#061220)}' +
     '.gt-b2{background:transparent;color:var(--text,#ECF1F8);box-shadow:inset 0 0 0 1.5px var(--line,#25334E)}' +
+    '.apc-gate .gt-b3{display:block;margin:6px auto 0;background:none;border:0;color:var(--ice,#7CC8FF);font:inherit;font-size:.92rem;cursor:pointer;padding:8px}' +
+    '.gt-chk{display:flex;gap:10px;align-items:flex-start;font-size:.92rem;color:var(--text,#ECF1F8);cursor:pointer}' +
+    '.gt-chk input{width:22px;height:22px;flex:0 0 22px;margin:1px 0 0;accent-color:var(--ice,#7FD4FF)}' +
+    '.sy-devbox{display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--line,#25334E);padding-top:12px}.sy-devbox p{margin:0}.sy-devn{font-weight:700}' +
+    '.sy-devs{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}' +
+    '.sy-devs li{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:12px;background:var(--panel-2,#16223A)}' +
+    '.sy-devs li small{display:block;color:var(--muted,#8697B3);font-size:.85rem}.sy-me{font-size:.75rem;font-weight:700;color:var(--ice,#7FD4FF);text-transform:uppercase;letter-spacing:.06em;margin-left:6px}' +
+    '.gt-pn .sy-devs button{min-height:40px;padding:0 14px;background:transparent;color:var(--text,#ECF1F8);box-shadow:inset 0 0 0 1.5px var(--line,#25334E);font-size:14px}' +
     '.gt-err{color:var(--red,#FF4458)!important}#gt-msg{color:var(--ice,#7FD4FF)}#gt-msg:empty{display:none}';
   (document.head || document.documentElement).appendChild(st);
 
@@ -650,5 +887,19 @@
   window.addEventListener('online', badge);
   try { new MutationObserver(function(){ if (window.APC_screen === 'parents' && !document.getElementById('sy-banner')) banner(); })
     .observe(document.documentElement, { childList:true, subtree:true }); } catch(e){}
-  window.APCSync = { mount:mount, sync:cycle, screen:screen, status:function(){ return { enabled:enabled, logged:logged(), status:meta.status || '', linked:linked(), dirty:Object.keys(meta.dirty).length, lastSync:meta.lastSync }; }, _cfg:CFG, _merge:mergeText };
+  // APC 3.6: Passwort des Familien-Logins prüfen («PIN vergessen»); die neue Sitzung wird nicht übernommen
+  function verifyPassword(pw){
+    if (!enabled || !logged() || !meta.session.email) return Promise.reject(new Error('Ohne Familien-Login nicht möglich.'));
+    return req('/auth/v1/token?grant_type=password', { method:'POST', body:{ email:meta.session.email, password:pw } })
+      .then(function(){ return true; }, function(e){ if (e.status === 400 || e.status === 401) return false; throw e; });
+  }
+  // APC 3.9: Einwilligung Gesundheitsdaten. Ohne SQL-Skript oder vor der ersten Prüfung gilt sie als erteilt (Verhalten wie bisher).
+  function health(){ return meta.gh !== false; }
+  function ghChanged(){ setTimeout(function(){ try { window.dispatchEvent(new Event('apc-health')); } catch(e){} }, 0); }   // die App zeichnet neu
+  function setHealth(on){
+    on = !!on;
+    if (meta.dsv === 'ohne-sql' || !logged()){ return Promise.reject(new Error('Die Einstellung braucht das Skript 06_datenschutz.sql in Supabase.')); }
+    return api('/rest/v1/rpc/gesundheit_setzen', { method:'POST', body:{ p_ja:on } }).then(function(){ meta.gh = on; saveMeta(); return on; });
+  }
+  window.APCSync = { mount:mount, health:health, setHealth:setHealth, dsVersion:function(){ return meta.dsv; }, sync:cycle, screen:screen, verifyPassword:verifyPassword, changePassword:changePassword, status:function(){ return { enabled:enabled, logged:logged(), email:(meta.session && meta.session.email) || '', status:meta.status || '', linked:linked(), voll:!!meta.voll, device:meta.device, dirty:Object.keys(meta.dirty).length, lastSync:meta.lastSync }; }, _cfg:CFG, _merge:mergeText };
 })();
